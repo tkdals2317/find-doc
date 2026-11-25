@@ -41,6 +41,8 @@ description: find-doc 최초 설정 (Atlassian 주소·자격증명, Jira 프로
        결과의 `added`(새 파일 수), `estimate_minutes`(예상 시간), `excluded_files`(의미 없어 보여 뺀 파일과 이유)를 알려주고, 필요한 파일이 빠졌으면 `FD focus include <file key>` 로 되돌린다고 안내해. 팀 멤버가 아니면 403 이 난다 → 팀에 가입된 계정으로 Aside 에 로그인했는지 확인.
        등록한 팀은 기억해 두고, 이후 `/find-doc:reindex` 때마다 새로 생긴 파일을 자동으로 추가한다.
    - 개인 키워드가 있는지 물어(선택): 있으면 `FD config set extra_keywords '["…"]'`.
+   - **팀원이 내보낸 인덱스가 있으면 먼저 그걸 쓴다**: "팀원에게 받은 `find-doc-index-날짜.zip` 이 있나요? 있으면 다시 인덱싱하지 않아도 돼요" 라고 묻는다.
+     있으면 `FD import <경로>` (Bash `run_in_background`) 로 불러오고 아래 첫 인덱싱은 건너뛴다. 이후 `/find-doc:reindex` 는 받은 뒤 바뀐 파일만 다시 받는다.
    - 첫 인덱싱 (둘 다 Bash `run_in_background`, 순서대로):
      1. `FD reindex` — 조직 전체 파일 단위, 3~6분
      2. 지정 파일이 있으면 `FD crawl` — Aside 탭 3개로 동시에, 각 파일의 로컬 사본(.fig, 이미지 제외)을 받아 페이지·프레임·레이어를 읽는다.

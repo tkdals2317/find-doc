@@ -17,6 +17,8 @@ stdlib 만 쓴다. 모든 출력은 JSON(stdout). 사람용 메시지는 stderr.
                                  레이어까지 깊게 인덱싱할 '지정 파일' 관리
   crawl [--key KEY...] [--force] [--tab ID]
                                  지정 파일의 .fig 사본을 받아 페이지·프레임·레이어 인덱싱 (파일당 수 분)
+  export [--out PATH]            인덱스를 zip 하나로 내보내기 (기본 ~/Downloads/find-doc-index-날짜.zip)
+  import PATH [--force]          다른 사람이 내보낸 zip 불러오기 (내 것보다 새로 인덱싱된 파일만 교체, --force 는 전부)
   config show | config set KEY VALUE
   cred status                    Atlassian 자격증명 확인 (값은 출력하지 않음)
   cred set                       터미널에서 직접 입력 (Claude 에게 토큰을 넘기지 않는다)
@@ -1569,6 +1571,151 @@ def cmd_status(a):
     })
 
 
+# ---------- 명령: export / import ----------
+# 한 사람이 인덱싱한 결과를 zip 하나로 넘겨, 다른 사람은 Figma 를 다시 받지 않고 그대로 쓴다.
+# 담는 것: 파일 목록(figma.jsonl), 레이어 DB(검색 테이블 lsearch 는 받는 쪽에서 다시 만든다), 지정 파일·팀, 팀 이름표.
+# 담지 않는 것: Atlassian 주소·자격증명, 개인 설정.
+
+EXPORT_FORMAT = 1
+LAYER_COLS = "key, file, page, page_id, node, name, type, level, path, text"
+
+
+def cmd_export(a):
+    import sqlite3
+    import zipfile
+    migrate_layer_jsonl()
+    cfg, meta = load_config(), load_json(META, {})
+    lm = {k: v for k, v in meta.get("layers", {}).items() if v.get("complete")}
+    path = os.path.abspath(os.path.expanduser(a.out or os.path.join(downloads_dir(), f"find-doc-index-{today()}.zip")))
+    tmp_db = os.path.join(IDX_DIR, "export.tmp.db")
+    if os.path.exists(tmp_db):
+        os.remove(tmp_db)
+    if lm and os.path.exists(LAYER_DB):
+        print("  레이어 DB 를 복사하는 중…", file=sys.stderr, flush=True)
+        con = sqlite3.connect(tmp_db)
+        con.execute("ATTACH ? AS s", (LAYER_DB,))
+        con.execute(f"CREATE TABLE layers AS SELECT {LAYER_COLS} FROM s.layers")
+        con.execute("CREATE TABLE pages AS SELECT key, file, page, page_id FROM s.pages")
+        con.commit()
+        con.close()
+    manifest = {"format": EXPORT_FORMAT, "exported_at": now().isoformat(timespec="seconds"),
+                "org_id": cfg["figma"].get("org_id"), "org_name": cfg["figma"].get("org_name"),
+                "indexed_at": meta.get("indexed_at"), "layers": lm,
+                "focus_files": cfg["figma"].get("focus_files", []),
+                "focus_teams": cfg["figma"].get("focus_teams", []),
+                "teams": load_json(TEAMS, None)}
+    print("  압축하는 중… (레이어 DB 가 크면 몇 분 걸려요)", file=sys.stderr, flush=True)
+    part = path + ".part"
+    with zipfile.ZipFile(part, "w", zipfile.ZIP_DEFLATED, allowZip64=True) as z:
+        z.writestr("manifest.json", json.dumps(manifest, ensure_ascii=False))
+        if os.path.exists(IDX):
+            z.write(IDX, "figma.jsonl")
+        if os.path.exists(tmp_db):
+            z.write(tmp_db, "layers.db")
+    os.replace(part, path)
+    if os.path.exists(tmp_db):
+        os.remove(tmp_db)
+    out({"ok": True, "path": path, "size_mb": round(os.path.getsize(path) / 1e6),
+         "files": len(load_index()), "layer_files": len(lm),
+         "layers": sum(v.get("layers") or 0 for v in lm.values())})
+
+
+def cmd_import(a):
+    import sqlite3
+    import zipfile
+    src = os.path.abspath(os.path.expanduser(a.path))
+    if not os.path.isfile(src) or not zipfile.is_zipfile(src):
+        die(f"zip 파일이 아닙니다: {src}")
+    with zipfile.ZipFile(src) as z:
+        names = set(z.namelist())
+        if "manifest.json" not in names:
+            die("find-doc export 로 만든 파일이 아닙니다 (manifest.json 없음)")
+        man = json.loads(z.read("manifest.json"))
+        if man.get("format") != EXPORT_FORMAT:
+            die(f"지원하지 않는 형식입니다 (format={man.get('format')}). find-doc 을 업데이트하세요")
+        cfg = load_config()
+        warn = None
+        if cfg["figma"].get("org_id") and man.get("org_id") and cfg["figma"]["org_id"] != man["org_id"]:
+            warn = f"내 Figma 조직({cfg['figma'].get('org_name')})과 다른 조직({man.get('org_name')})의 인덱스예요"
+
+        # 1) 파일 목록: 처음 보는 파일은 추가, 겹치면 더 최근에 확인된 쪽 (내 메모·수동 등록은 유지)
+        rows, added, updated = load_index(), 0, 0
+        if "figma.jsonl" in names:
+            for line in z.read("figma.jsonl").decode("utf-8").splitlines():
+                if not line.strip():
+                    continue
+                r = json.loads(line)
+                old = rows.get(r["key"])
+                if old is None:
+                    rows[r["key"]] = r
+                    added += 1
+                elif (r.get("last_seen") or "") > (old.get("last_seen") or ""):
+                    if old.get("note") and not r.get("note"):
+                        r["note"] = old["note"]
+                    if old.get("source") == "manual":
+                        r["source"] = "manual"
+                    rows[r["key"]] = r
+                    updated += 1
+            save_index(rows)
+
+        # 2) 레이어: 내 것보다 나중에 인덱싱된 파일만 통째로 교체 (--force 면 전부)
+        meta = load_json(META, {})
+        lm = meta.setdefault("layers", {})
+        take = [k for k, v in man.get("layers", {}).items()
+                if a.force or (v.get("crawled_at") or "") > ((lm.get(k) or {}).get("crawled_at") or "")]
+        n_layers = 0
+        if take and "layers.db" in names:
+            migrate_layer_jsonl()
+            tmp_db = os.path.join(IDX_DIR, "import.tmp.db")
+            print(f"  레이어 DB 를 푸는 중… ({len(take)}개 파일)", file=sys.stderr, flush=True)
+            with z.open("layers.db") as fi, open(tmp_db, "wb") as fo:
+                shutil.copyfileobj(fi, fo, 1 << 20)
+            try:
+                con = _db()
+                con.execute("ATTACH ? AS b", (tmp_db,))
+                con.execute("CREATE TEMP TABLE t (key TEXT PRIMARY KEY)")
+                con.executemany("INSERT INTO t VALUES (?)", [(k,) for k in take])
+                sel = "key IN (SELECT key FROM t)"
+                with con:
+                    con.execute(f"DELETE FROM lsearch WHERE id IN (SELECT rowid FROM layers WHERE {sel})")
+                    con.execute(f"DELETE FROM layers WHERE {sel}")
+                    con.execute(f"DELETE FROM pages WHERE {sel}")
+                    n_layers = con.execute(f"INSERT INTO layers ({LAYER_COLS}) SELECT {LAYER_COLS} FROM b.layers "
+                                           f"WHERE {sel}").rowcount
+                    con.execute(f"INSERT INTO pages SELECT key, file, page, page_id FROM b.pages WHERE {sel}")
+                    con.execute("INSERT INTO lsearch (id, nt) SELECT rowid, lower(substr(name || ' ' || text, 1, 300)) "
+                                f"FROM layers WHERE {sel}")
+                con.execute("DETACH b")
+                con.close()
+            finally:
+                os.remove(tmp_db)
+            for k in take:
+                lm[k] = man["layers"][k]
+        if (man.get("indexed_at") or "") > (meta.get("indexed_at") or ""):
+            meta["indexed_at"] = man["indexed_at"]
+        save_json(META, meta)
+
+    # 3) 지정 파일·팀: 없는 것만 보탠다 (내가 제외한 파일은 다시 넣지 않는다)
+    user = load_json(CONFIG, {})
+    fig = user.setdefault("figma", {})
+    ff = fig.setdefault("focus_files", [])
+    skip = {f["key"] for f in ff} | {x["key"] for x in fig.get("excluded", [])}
+    new_focus = [f for f in man.get("focus_files", []) if f["key"] not in skip]
+    ff.extend(new_focus)
+    ft = fig.setdefault("focus_teams", [])
+    have = {t.get("url") for t in ft}
+    ft.extend(t for t in man.get("focus_teams", []) if t.get("url") not in have)
+    save_json(CONFIG, user)
+    if man.get("teams") and not os.path.exists(TEAMS):
+        save_json(TEAMS, man["teams"])
+
+    out({"ok": True, "from": {"exported_at": man.get("exported_at"), "org_name": man.get("org_name")},
+         "file_index": {"added": added, "updated": updated, "total": len(rows)},
+         "layer_index": {"replaced_files": len(take), "kept_mine": len(man.get("layers", {})) - len(take),
+                         "layers": n_layers},
+         "focus_files_added": len(new_focus), "warning": warn})
+
+
 # ---------- 명령: add ----------
 
 def parse_figma_url(u):
@@ -1787,6 +1934,9 @@ def main():
     p = sp.add_parser("config"); p.add_argument("action", choices=["show", "set"]); p.add_argument("key", nargs="?")
     p.add_argument("value", nargs="?"); p.set_defaults(fn=cmd_config)
     p = sp.add_parser("cred"); p.add_argument("action", choices=["status", "set"]); p.set_defaults(fn=cmd_cred)
+    p = sp.add_parser("export"); p.add_argument("--out"); p.set_defaults(fn=cmd_export)
+    p = sp.add_parser("import"); p.add_argument("path"); p.add_argument("--force", action="store_true")
+    p.set_defaults(fn=cmd_import)
 
     a = ap.parse_args()
     a.fn(a)

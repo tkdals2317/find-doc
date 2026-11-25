@@ -39,6 +39,17 @@
 | 지금 상태 확인 | `/find-doc:status` (인덱싱 뒤 수정된 파일까지 보려면 `--online`) |
 | 인덱싱 진행 상황 보기 | `/find-doc-progress` (레이어 인덱싱 중, 3초마다 갱신) |
 | 제외된 파일 되돌리기 | `status` 에 나온 file key 로 `finddoc.py focus include <key>` |
+| 내 인덱스를 팀원에게 넘기기 | `/find-doc:export` → `~/Downloads/find-doc-index-날짜.zip` |
+| 팀원 인덱스 불러오기 | `/find-doc:import <zip 경로>` — 다시 인덱싱하지 않고 바로 검색 |
+
+### 인덱스 공유 (export / import)
+
+레이어 인덱싱은 한 사람이 한 번만 하면 된다. 그 사람이 `/find-doc:export` 로 zip 을 만들어 넘기면, 받은 사람은 `/find-doc:import <zip>` 으로 불러와 바로 검색한다. setup 중 첫 인덱싱 단계에서도 zip 이 있는지 물어본다.
+
+- 담기는 것: 조직 파일 목록(`figma.jsonl`), 레이어 DB, 지정 파일·팀 목록, 팀 이름표. Atlassian 주소·토큰 같은 개인 설정은 담기지 않는다.
+- 합치는 규칙: 처음 보는 파일은 추가하고, 양쪽에 다 있으면 **더 나중에 인덱싱한 쪽**을 쓴다. 내가 단 메모, 내가 제외한 파일은 그대로 둔다. 받은 것으로 전부 덮어쓰려면 `--force`.
+- 불러온 뒤 `/find-doc:reindex` 를 돌리면 받은 시점 이후에 편집된 파일만 다시 받는다 (Aside 와 Figma 로그인이 필요).
+- 회사 기획서 내용이 들어 있으니 사내 채널로만 공유한다.
 
 ### add 와 reindex 의 차이
 
@@ -137,6 +148,8 @@ claude plugin update find-doc@find-doc
 | `/find-doc:reindex` | Figma 인덱스 갱신. 일주일에 한 번 권장. 중간에 끊겨도 이어서 진행 |
 | `/find-doc:add <figma 파일 URL> [메모]` | 파일 링크 직접 등록 |
 | `/find-doc:add <팀·프로젝트 URL>` | 그 아래 디자인 파일 전부를 레이어 인덱싱 대상으로 등록 |
+| `/find-doc:export [--out 경로]` | 인덱스를 zip 하나로 내보내기 |
+| `/find-doc:import <zip> [--force]` | 팀원이 내보낸 인덱스 불러오기 |
 
 지정 파일 관리(직접 실행할 때): `finddoc.py focus add <파일 url...>` / `focus add-team <팀·프로젝트 url...>` / `focus list` / `focus remove <file key 또는 team id>` → `finddoc.py crawl [--workers 3] [--limit N]` 로 레이어 인덱싱. `--workers` 는 동시에 받는 파일 수(기본 4, 최대 6), `--parse-workers` 는 해석 프로세스 수(기본: CPU 코어 수 - 2, 최대 6). 일시적 오류(Aside 연결 끊김·시간 초과)로 실패한 파일은 끝에 한 번 하나씩 다시 시도한다. 같은 이름 파일은 다운로드가 섞이지 않게 한 번에 하나씩 처리한다.
 
