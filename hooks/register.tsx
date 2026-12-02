@@ -11,6 +11,7 @@ const status = atom({ plugin: 'find-doc', key: 'status' } as const, null, { shap
 const RESULT = /^\s+\[(\d+)\/(\d+)\]\s+(.+?):\s+(.*)$/
 const QUEUED = /^\s+↳\s+(.+?):\s+저장 완료/
 const TOTAL = /^\s+(\d+)개 파일:/
+const RETRY = /^\s+\[재시도\]\s+(.+?):\s+(.*)$/
 
 function parse(text: string, logPath: string, prev: CrawlStatus | null, nowMs: number): CrawlStatus {
   let total = 0
@@ -26,6 +27,19 @@ function parse(text: string, logPath: string, prev: CrawlStatus | null, nowMs: n
     if (t) total = Number(t[1])
     const q = QUEUED.exec(line)
     if (q) queued.push(q[1])
+    const r = RETRY.exec(line)
+    if (r && r[2].includes('개 레이어')) {
+      // 일시적 오류로 실패했다가 재시도에서 성공한 파일은 성공으로 고친다
+      const i = results.findIndex(x => x.name === r[1] && x.kind === 'fail')
+      if (i >= 0) {
+        results.splice(i, 1)
+        fail--
+        ok++
+        layers += Number((/(\d+)개 레이어/.exec(r[2]) || ['', '0'])[1])
+        results.push({ name: r[1], kind: 'ok', detail: `${r[2]} (재시도)` })
+      }
+      continue
+    }
     const m = RESULT.exec(line)
     if (!m) continue
     total = Number(m[2])
@@ -105,7 +119,6 @@ async function refresh($: EngineInterface): Promise<void> {
 export const register: Register = on => {
   on('session.start', async ($, e, next) => {
     await $.command.register({ name: 'find-doc-progress', description: 'find-doc 레이어 인덱싱 진행 상황 패널 열기' })
-    void $.ui.open({ id: PANE, title: 'find-doc 인덱싱' })
     $.clock.every(3000, () => {
       void refresh($)
     })
